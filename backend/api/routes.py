@@ -1,11 +1,13 @@
-from typing import Optional
+from typing import Optional, List
 import uuid
 import json
+from datetime import datetime
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Header
 from fastapi.responses import Response
+from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, or_
 from db.session import get_db
 from core.config import settings
 from models.event import Event
@@ -23,6 +25,15 @@ from temporal_engine.gaps import detect_gaps
 from temporal_engine.confidence import compute_confidence
 from relationship_engine.resolver import resolve_entities
 from reporting.exporter import build_export, render_text_report
+
+
+class ChatMessage(BaseModel):
+    role: str
+    content: str
+
+class ChatRequest(BaseModel):
+    message: str
+    history: List[ChatMessage] = []
 
 router = APIRouter()
 
@@ -50,12 +61,25 @@ async def list_events(
 # ── Timeline ────────────────────────────────────────────────────────────────
 
 @router.get("/{investigation_id}/timeline", response_model=TimelineOut)
-async def get_timeline(investigation_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
-    result = await db.execute(
-        select(Event)
-        .where(Event.investigation_id == investigation_id)
-        .order_by(Event.timestamp.asc().nullslast())
-    )
+async def get_timeline(
+    investigation_id: uuid.UUID,
+    start_time: Optional[str] = None,
+    end_time: Optional[str] = None,
+    db: AsyncSession = Depends(get_db),
+):
+    q = select(Event).where(Event.investigation_id == investigation_id)
+    if start_time:
+        try:
+            q = q.where(Event.timestamp >= datetime.fromisoformat(start_time))
+        except ValueError:
+            raise HTTPException(400, "Invalid start_time; use ISO 8601")
+    if end_time:
+        try:
+            q = q.where(Event.timestamp <= datetime.fromisoformat(end_time))
+        except ValueError:
+            raise HTTPException(400, "Invalid end_time; use ISO 8601")
+    q = q.order_by(Event.timestamp.asc().nullslast())
+    result = await db.execute(q)
     events = result.scalars().all()
     conflicts = detect_conflicts(events)
     return TimelineOut(events=events, conflicts=conflicts, total=len(events))
@@ -199,7 +223,90 @@ Be concise and direct. Use plain text, no markdown headers."""
     return {"explanation": explanation}
 
 
-# ── Entities & Graph ────────────────────────────────────────────────────────
+# ── AI Investigation chat ─────────────────────────────────────────────────────
+
+@router.post("/{investigation_id}/chat")
+async def chat_investigation(
+    investigation_id: uuid.UUID,
+    payload: ChatRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    inv = await db.get(Investigation, investigation_id)
+    if not inv:
+        raise HTTPException(404, "Investigation not found")
+
+    api_key = settings.ANTHROPIC_API_KEY
+    if not api_key:
+        raise HTTPException(422, "No Anthropic API key configured. Set ANTHROPIC_API_KEY in .env.")
+
+    events_result = await db.execute(
+        select(Event)
+        .where(Event.investigation_id == investigation_id)
+        .order_by(Event.timestamp.asc().nullslast())
+        .limit(60)
+    )
+    events = events_result.scalars().all()
+
+    event_lines = []
+    for ev in events:
+        parts = []
+        if ev.timestamp:
+            parts.append(ev.timestamp.strftime("%Y-%m-%d %H:%M:%S"))
+        if ev.severity and ev.severity != "info":
+            parts.append(f"[{ev.severity.upper()}]")
+        if ev.actor:
+            parts.append(f"actor={ev.actor}")
+        if ev.action:
+            parts.append(f"action={ev.action.replace('_', ' ')}")
+        if ev.object:
+            parts.append(f"object={ev.object}")
+        if ev.raw and not ev.action:
+            parts.append(ev.raw[:100])
+        event_lines.append(" | ".join(parts))
+
+    system_prompt = f"""You are an AI assistant helping investigate an incident titled "{inv.title}".
+{f'Description: {inv.description}' if inv.description else ''}
+
+Timeline of {len(events)} events (chronological):
+{chr(10).join(f'  {i+1}. {line}' for i, line in enumerate(event_lines))}
+
+Answer questions about this investigation based solely on the evidence above. Be concise and direct. \
+Cite specific events by number when relevant. If asked about something not in the evidence, say so."""
+
+    messages = [{"role": m.role, "content": m.content} for m in payload.history]
+    messages.append({"role": "user", "content": payload.message})
+
+    llm_payload = {
+        "model": settings.ANTHROPIC_MODEL,
+        "max_tokens": 1024,
+        "system": system_prompt,
+        "messages": messages,
+    }
+
+    base_url = settings.ANTHROPIC_BASE_URL.rstrip("/")
+    async with httpx.AsyncClient(timeout=60) as client:
+        try:
+            resp = await client.post(
+                f"{base_url}/v1/messages",
+                json=llm_payload,
+                headers={
+                    "Content-Type": "application/json",
+                    "x-api-key": api_key,
+                    "anthropic-version": "2023-06-01",
+                },
+            )
+        except httpx.RequestError as exc:
+            raise HTTPException(502, f"Could not reach LLM endpoint: {exc}")
+
+    if resp.status_code == 401:
+        raise HTTPException(401, "Invalid API key.")
+    if resp.status_code == 429:
+        raise HTTPException(429, "Rate limit exceeded.")
+    if resp.status_code != 200:
+        raise HTTPException(502, f"LLM API error {resp.status_code}: {resp.text[:200]}")
+
+    reply = resp.json()["content"][0]["text"]
+    return {"reply": reply}
 
 @router.post("/{investigation_id}/entities/resolve", response_model=dict)
 async def trigger_resolve(investigation_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
@@ -345,6 +452,92 @@ async def list_all_evidence(
         }
         for ev, title in rows
     ]
+
+@global_router.get("/search")
+async def global_search(
+    q: str = "",
+    db: AsyncSession = Depends(get_db),
+    x_user_email: Optional[str] = Header(default=None),
+):
+    if len(q) < 2:
+        return {"events": [], "evidence": [], "entities": [], "total": 0}
+
+    pattern = f"%{q}%"
+
+    ev_q = (
+        select(Event, Investigation.title)
+        .join(Investigation, Event.investigation_id == Investigation.id)
+        .where(or_(
+            Event.raw.ilike(pattern),
+            Event.action.ilike(pattern),
+            Event.actor.ilike(pattern),
+            Event.object.ilike(pattern),
+        ))
+        .limit(10)
+    )
+    if x_user_email:
+        ev_q = ev_q.where(Investigation.owner_email == x_user_email)
+    ev_rows = (await db.execute(ev_q)).all()
+    events_out = [
+        {
+            "id": str(ev.id),
+            "investigation_id": str(ev.investigation_id),
+            "investigation_title": title,
+            "action": ev.action,
+            "actor": ev.actor,
+            "raw": (ev.raw or "")[:80],
+            "timestamp": ev.timestamp.isoformat() if ev.timestamp else None,
+            "severity": ev.severity,
+        }
+        for ev, title in ev_rows
+    ]
+
+    file_q = (
+        select(EvidenceFile, Investigation.title)
+        .join(Investigation, EvidenceFile.investigation_id == Investigation.id)
+        .where(EvidenceFile.original_name.ilike(pattern))
+        .limit(5)
+    )
+    if x_user_email:
+        file_q = file_q.where(Investigation.owner_email == x_user_email)
+    file_rows = (await db.execute(file_q)).all()
+    evidence_out = [
+        {
+            "id": str(ef.id),
+            "investigation_id": str(ef.investigation_id),
+            "investigation_title": title,
+            "original_name": ef.original_name,
+            "status": ef.status,
+        }
+        for ef, title in file_rows
+    ]
+
+    ent_q = (
+        select(Entity, Investigation.title)
+        .join(Investigation, Entity.investigation_id == Investigation.id)
+        .where(or_(
+            Entity.name.ilike(pattern),
+            Entity.canonical_name.ilike(pattern),
+        ))
+        .limit(5)
+    )
+    if x_user_email:
+        ent_q = ent_q.where(Investigation.owner_email == x_user_email)
+    ent_rows = (await db.execute(ent_q)).all()
+    entities_out = [
+        {
+            "id": str(ent.id),
+            "investigation_id": str(ent.investigation_id),
+            "investigation_title": title,
+            "name": ent.name,
+            "entity_type": ent.entity_type,
+        }
+        for ent, title in ent_rows
+    ]
+
+    total = len(events_out) + len(evidence_out) + len(entities_out)
+    return {"events": events_out, "evidence": evidence_out, "entities": entities_out, "total": total}
+
 
 @global_router.get("/workspaces", response_model=list[dict])
 async def list_all_workspaces(

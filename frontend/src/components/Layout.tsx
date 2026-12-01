@@ -1,8 +1,9 @@
-import { Link, useLocation } from 'react-router-dom'
-import { Search, FolderSearch, Library, LayoutGrid, Settings, HelpCircle, Bell, ChevronDown, Github, LogOut, User, X, CheckCircle, AlertTriangle, Info } from 'lucide-react'
+import { Link, useLocation, useNavigate } from 'react-router-dom'
+import { Search, FolderSearch, Library, LayoutGrid, Settings, HelpCircle, Bell, ChevronDown, Github, LogOut, User, X, CheckCircle, AlertTriangle, Info, FileText, Cpu, Hash } from 'lucide-react'
 import clsx from 'clsx'
 import { useState, useRef, useEffect } from 'react'
 import { useAuth } from '../context/AuthContext'
+import { api } from '../services/api'
 
 const WORKSPACES = [
   { id: 'engineering', name: 'Engineering', subtitle: 'Developer Workspace', color: 'bg-success' },
@@ -15,6 +16,13 @@ const NOTIFICATIONS = [
   { id: 2, type: 'warning', title: 'Investigation stalled', body: 'INV-089 has had no updates for 7 days', time: '1h ago', read: false },
   { id: 3, type: 'info', title: 'Export complete', body: 'Your evidence export is ready to download', time: '3h ago', read: true },
 ]
+
+interface SearchResults {
+  events: { id: string; investigation_id: string; investigation_title: string; action: string | null; actor: string | null; raw: string; timestamp: string | null; severity: string }[]
+  evidence: { id: string; investigation_id: string; investigation_title: string; original_name: string; status: string }[]
+  entities: { id: string; investigation_id: string; investigation_title: string; name: string; entity_type: string }[]
+  total: number
+}
 
 function useDropdown() {
   const [open, setOpen] = useState(false)
@@ -33,6 +41,7 @@ function useDropdown() {
 
 export default function Layout({ children }: { children: React.ReactNode }) {
   const { pathname } = useLocation()
+  const navigate = useNavigate()
   const { user, logout } = useAuth()
   const [activeWorkspace, setActiveWorkspace] = useState(WORKSPACES[0])
   const [notifications, setNotifications] = useState(NOTIFICATIONS)
@@ -40,6 +49,41 @@ export default function Layout({ children }: { children: React.ReactNode }) {
   const notifDropdown = useDropdown()
   const profileDropdown = useDropdown()
   const sidebarProfileDropdown = useDropdown()
+
+  const [searchQuery, setSearchQuery] = useState('')
+  const [searchResults, setSearchResults] = useState<SearchResults | null>(null)
+  const [searchOpen, setSearchOpen] = useState(false)
+  const [searchLoading, setSearchLoading] = useState(false)
+  const searchRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    function handleClick(e: MouseEvent) {
+      if (searchRef.current && !searchRef.current.contains(e.target as Node)) setSearchOpen(false)
+    }
+    document.addEventListener('mousedown', handleClick)
+    return () => document.removeEventListener('mousedown', handleClick)
+  }, [])
+
+  useEffect(() => {
+    if (searchQuery.length < 2) { setSearchResults(null); setSearchOpen(false); return }
+    const timer = setTimeout(async () => {
+      setSearchLoading(true)
+      try {
+        const resp = await api.get('/search', { params: { q: searchQuery } })
+        setSearchResults(resp.data)
+        setSearchOpen(true)
+      } catch { /* ignore */ } finally {
+        setSearchLoading(false)
+      }
+    }, 300)
+    return () => clearTimeout(timer)
+  }, [searchQuery])
+
+  function goToInvestigation(investigationId: string) {
+    navigate(`/investigations/${investigationId}`)
+    setSearchQuery('')
+    setSearchOpen(false)
+  }
 
   const unreadCount = notifications.filter(n => !n.read).length
 
@@ -152,14 +196,82 @@ export default function Layout({ children }: { children: React.ReactNode }) {
         {/* Top bar */}
         <header className="h-12 flex-shrink-0 border-b border-border bg-panel flex items-center px-5 gap-4">
           <div className="flex-1 flex items-center gap-2 max-w-xl">
-            <div className="flex-1 relative">
+            <div className="flex-1 relative" ref={searchRef}>
               <Search size={13} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted" />
               <input
                 type="text"
+                value={searchQuery}
+                onChange={e => setSearchQuery(e.target.value)}
+                onFocus={() => { if (searchResults && searchResults.total > 0) setSearchOpen(true) }}
                 placeholder="Search events, evidence, entities..."
                 className="w-full bg-surface border border-border rounded-md pl-8 pr-16 py-1.5 text-xs text-foreground placeholder-muted focus:outline-none focus:border-accent/50 transition-colors"
               />
-              <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[10px] text-muted border border-border rounded px-1 py-0.5 font-mono">⌘K</span>
+              {searchLoading ? (
+                <span className="absolute right-2.5 top-1/2 -translate-y-1/2">
+                  <span className="w-3 h-3 rounded-full border-2 border-accent/40 border-t-accent animate-spin block" />
+                </span>
+              ) : (
+                <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[10px] text-muted border border-border rounded px-1 py-0.5 font-mono">⌘K</span>
+              )}
+
+              {/* Search dropdown */}
+              {searchOpen && searchResults && searchResults.total > 0 && (
+                <div className="absolute top-full left-0 right-0 mt-1 bg-panel border border-border rounded-lg shadow-xl z-50 overflow-hidden max-h-80 overflow-y-auto">
+                  {searchResults.events.length > 0 && (
+                    <div>
+                      <p className="px-3 py-1.5 text-[9px] uppercase tracking-wider text-muted font-semibold border-b border-border bg-panel-2">Events</p>
+                      {searchResults.events.map(ev => (
+                        <button key={ev.id} onClick={() => goToInvestigation(ev.investigation_id)}
+                          className="w-full flex items-start gap-2.5 px-3 py-2 hover:bg-black/5 transition-colors text-left border-b border-border/50 last:border-0">
+                          <Cpu size={12} className="text-accent flex-shrink-0 mt-0.5" />
+                          <div className="min-w-0 flex-1">
+                            <p className="text-xs text-foreground truncate">{ev.action?.replace(/_/g, ' ') || ev.raw || 'Event'}</p>
+                            <p className="text-[10px] text-muted truncate">{ev.investigation_title}{ev.actor ? ` · ${ev.actor}` : ''}</p>
+                          </div>
+                          {ev.severity && ev.severity !== 'info' && (
+                            <span className="text-[9px] text-muted capitalize flex-shrink-0">{ev.severity}</span>
+                          )}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {searchResults.evidence.length > 0 && (
+                    <div>
+                      <p className="px-3 py-1.5 text-[9px] uppercase tracking-wider text-muted font-semibold border-b border-border bg-panel-2">Evidence files</p>
+                      {searchResults.evidence.map(ef => (
+                        <button key={ef.id} onClick={() => goToInvestigation(ef.investigation_id)}
+                          className="w-full flex items-start gap-2.5 px-3 py-2 hover:bg-black/5 transition-colors text-left border-b border-border/50 last:border-0">
+                          <FileText size={12} className="text-muted flex-shrink-0 mt-0.5" />
+                          <div className="min-w-0 flex-1">
+                            <p className="text-xs text-foreground truncate">{ef.original_name}</p>
+                            <p className="text-[10px] text-muted truncate">{ef.investigation_title}</p>
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {searchResults.entities.length > 0 && (
+                    <div>
+                      <p className="px-3 py-1.5 text-[9px] uppercase tracking-wider text-muted font-semibold border-b border-border bg-panel-2">Entities</p>
+                      {searchResults.entities.map(ent => (
+                        <button key={ent.id} onClick={() => goToInvestigation(ent.investigation_id)}
+                          className="w-full flex items-start gap-2.5 px-3 py-2 hover:bg-black/5 transition-colors text-left border-b border-border/50 last:border-0">
+                          <Hash size={12} className="text-muted flex-shrink-0 mt-0.5" />
+                          <div className="min-w-0 flex-1">
+                            <p className="text-xs text-foreground truncate">{ent.name}</p>
+                            <p className="text-[10px] text-muted truncate">{ent.investigation_title} · {ent.entity_type}</p>
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+              {searchOpen && searchResults && searchResults.total === 0 && searchQuery.length >= 2 && (
+                <div className="absolute top-full left-0 right-0 mt-1 bg-panel border border-border rounded-lg shadow-xl z-50 px-4 py-6 text-center">
+                  <p className="text-xs text-muted">No results for "{searchQuery}"</p>
+                </div>
+              )}
             </div>
           </div>
           <div className="flex items-center gap-3 ml-auto">

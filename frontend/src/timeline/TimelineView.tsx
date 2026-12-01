@@ -2,7 +2,7 @@ import { useState, useRef, useCallback, useEffect } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle, Clock, Filter, Flag,
-  Search, X, ChevronDown, SlidersHorizontal, Send, AlignJustify, Sparkles
+  Search, X, ChevronDown, SlidersHorizontal, Send, AlignJustify, Sparkles, Bot
 } from 'lucide-react'
 import type { TimelineResponse, Event, Conflict } from '../services/types'
 import { format } from 'date-fns'
@@ -94,7 +94,12 @@ export default function TimelineView({ timeline, investigationId }: { timeline?:
   const [severityFilter, setSeverityFilter] = useState('all')
   const [actorFilter, setActorFilter] = useState('all')
   const [sourceFilter, setSourceFilter] = useState<Set<string>>(new Set())
+  const [startDate, setStartDate] = useState('')
+  const [endDate, setEndDate] = useState('')
   const [chatInput, setChatInput] = useState('')
+  const [chatMessages, setChatMessages] = useState<{ role: 'user' | 'assistant'; content: string }[]>([])
+  const [isChatLoading, setIsChatLoading] = useState(false)
+  const chatEndRef = useRef<HTMLDivElement>(null)
   const [detailWidth, setDetailWidth] = useState(288)
   const resizeRef = useRef<{ startX: number; startWidth: number } | null>(null)
 
@@ -118,6 +123,31 @@ export default function TimelineView({ timeline, investigationId }: { timeline?:
     queryKey: ['flags', investigationId],
     queryFn: () => api.get(`/investigations/${investigationId}/flags`).then(r => r.data),
   })
+
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' })
+  }, [chatMessages])
+
+  async function sendChat() {
+    const msg = chatInput.trim()
+    if (!msg || isChatLoading) return
+    const history = chatMessages
+    setChatMessages(prev => [...prev, { role: 'user', content: msg }])
+    setChatInput('')
+    setIsChatLoading(true)
+    try {
+      const resp = await api.post(`/investigations/${investigationId}/chat`, {
+        message: msg,
+        history,
+      })
+      setChatMessages(prev => [...prev, { role: 'assistant', content: resp.data.reply }])
+    } catch (err: unknown) {
+      const detail = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail
+      setChatMessages(prev => [...prev, { role: 'assistant', content: detail ?? 'Failed to get response. Check your ANTHROPIC_API_KEY.' }])
+    } finally {
+      setIsChatLoading(false)
+    }
+  }
 
   const flagEvent = useMutation({
     mutationFn: (event_id: string) =>
@@ -159,8 +189,28 @@ export default function TimelineView({ timeline, investigationId }: { timeline?:
     if (severityFilter !== 'all' && e.severity !== severityFilter) return false
     if (actorFilter !== 'all' && e.actor !== actorFilter) return false
     if (sourceFilter.size > 0 && !sourceFilter.has(extractCategory(e))) return false
+    if (startDate || endDate) {
+      if (!e.timestamp) return true  // no timestamp → always visible
+      const evMs = new Date(e.timestamp.replace(' ', 'T')).getTime()
+      if (isNaN(evMs)) return true  // unparseable → always visible
+      if (startDate && evMs < new Date(startDate).getTime()) return false
+      if (endDate && evMs > new Date(endDate).getTime()) return false
+    }
     return true
   })
+
+  // Derive the event date span to guide the user
+  const eventTimes = timeline.events
+    .map(e => e.timestamp ? new Date(e.timestamp.replace(' ', 'T')).getTime() : NaN)
+    .filter(t => !isNaN(t))
+  const eventMin = eventTimes.length ? new Date(Math.min(...eventTimes)) : null
+  const eventMax = eventTimes.length ? new Date(Math.max(...eventTimes)) : null
+  // Format for datetime-local min/max attribute (YYYY-MM-DDTHH:MM:SS)
+  const toInputVal = (d: Date) => {
+    const pad = (n: number) => String(n).padStart(2, '0')
+    return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+  }
+  const dateIsActive = !!(startDate || endDate)
 
   const selectedEvent = selectedId ? filtered.find(e => e.id === selectedId) ?? null : null
 
@@ -178,12 +228,44 @@ export default function TimelineView({ timeline, investigationId }: { timeline?:
         </div>
 
         <div className="p-4 space-y-5 flex-1">
-          {/* Date range placeholder */}
+          {/* Date range */}
           <div>
-            <p className="text-[10px] uppercase tracking-wider text-muted font-semibold mb-2">Date range</p>
-            <div className="flex items-center gap-1.5 bg-panel-2 border border-border rounded-md px-2.5 py-1.5 text-xs text-muted">
-              <Clock size={11} className="flex-shrink-0" />
-              <span className="truncate">All time</span>
+            <div className="flex items-center justify-between mb-2">
+              <p className="text-[10px] uppercase tracking-wider text-muted font-semibold">Date range</p>
+              {dateIsActive && <span className="w-1.5 h-1.5 rounded-full bg-accent flex-shrink-0" />}
+            </div>
+            {eventMin && eventMax && (
+              <p className="text-[9px] text-muted mb-2 leading-relaxed">
+                Events: {format(eventMin, 'MMM d yyyy')} – {format(eventMax, 'MMM d yyyy')}
+              </p>
+            )}
+            <div className="space-y-2">
+              <div>
+                <p className="text-[9px] text-muted mb-1">From</p>
+                <input
+                  type="datetime-local"
+                  step="1"
+                  value={startDate}
+                  min={eventMin ? toInputVal(eventMin) : undefined}
+                  max={eventMax ? toInputVal(eventMax) : undefined}
+                  onChange={e => setStartDate(e.target.value)}
+                  style={{ colorScheme: 'dark' }}
+                  className="w-full bg-panel-2 border border-border rounded-md px-2 py-1 text-[10px] text-foreground focus:outline-none focus:border-accent/50 transition-colors"
+                />
+              </div>
+              <div>
+                <p className="text-[9px] text-muted mb-1">To</p>
+                <input
+                  type="datetime-local"
+                  step="1"
+                  value={endDate}
+                  min={startDate || (eventMin ? toInputVal(eventMin) : undefined)}
+                  max={eventMax ? toInputVal(eventMax) : undefined}
+                  onChange={e => setEndDate(e.target.value)}
+                  style={{ colorScheme: 'dark' }}
+                  className="w-full bg-panel-2 border border-border rounded-md px-2 py-1 text-[10px] text-foreground focus:outline-none focus:border-accent/50 transition-colors"
+                />
+              </div>
             </div>
           </div>
 
@@ -261,7 +343,7 @@ export default function TimelineView({ timeline, investigationId }: { timeline?:
         {/* Clear filters */}
         <div className="p-3 border-t border-border">
           <button
-            onClick={() => { setSeverityFilter('all'); setActorFilter('all'); setSourceFilter(new Set()) }}
+            onClick={() => { setSeverityFilter('all'); setActorFilter('all'); setSourceFilter(new Set()); setStartDate(''); setEndDate('') }}
             className="w-full flex items-center justify-center gap-1.5 py-1.5 text-xs text-muted hover:text-foreground transition-colors"
           >
             <X size={11} />
@@ -392,17 +474,58 @@ export default function TimelineView({ timeline, investigationId }: { timeline?:
           </div>
         )}
 
+        {/* Chat history */}
+        {chatMessages.length > 0 && (
+          <div className="max-h-56 overflow-y-auto border-t border-border bg-panel flex flex-col gap-2 px-4 py-3 flex-shrink-0">
+            {chatMessages.map((msg, i) => (
+              <div key={i} className={clsx('flex gap-2 text-xs', msg.role === 'user' ? 'justify-end' : 'justify-start')}>
+                {msg.role === 'assistant' && (
+                  <div className="w-5 h-5 rounded-full bg-accent/15 border border-accent/25 flex items-center justify-center flex-shrink-0 mt-0.5">
+                    <Bot size={10} className="text-accent" />
+                  </div>
+                )}
+                <div className={clsx(
+                  'max-w-[85%] rounded-lg px-3 py-2 text-[11px] leading-relaxed whitespace-pre-wrap',
+                  msg.role === 'user'
+                    ? 'bg-accent/15 text-foreground border border-accent/20'
+                    : 'bg-panel-2 text-foreground/80 border border-border'
+                )}>
+                  {msg.content}
+                </div>
+              </div>
+            ))}
+            {isChatLoading && (
+              <div className="flex gap-2 items-center">
+                <div className="w-5 h-5 rounded-full bg-accent/15 border border-accent/25 flex items-center justify-center flex-shrink-0">
+                  <Bot size={10} className="text-accent" />
+                </div>
+                <div className="flex gap-1 px-3 py-2">
+                  <span className="w-1.5 h-1.5 rounded-full bg-muted animate-bounce" style={{ animationDelay: '0ms' }} />
+                  <span className="w-1.5 h-1.5 rounded-full bg-muted animate-bounce" style={{ animationDelay: '150ms' }} />
+                  <span className="w-1.5 h-1.5 rounded-full bg-muted animate-bounce" style={{ animationDelay: '300ms' }} />
+                </div>
+              </div>
+            )}
+            <div ref={chatEndRef} />
+          </div>
+        )}
+
         {/* Chat bar */}
         <div className="flex items-center gap-2 px-4 py-2.5 border-t border-border bg-panel flex-shrink-0">
-          <span className="text-muted flex-shrink-0">✦</span>
+          <span className="text-muted flex-shrink-0"><Sparkles size={12} /></span>
           <input
             type="text"
             value={chatInput}
             onChange={e => setChatInput(e.target.value)}
+            onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendChat() } }}
             placeholder="Ask about this investigation..."
             className="flex-1 bg-transparent text-xs text-foreground placeholder-muted focus:outline-none"
           />
-          <button className="p-1.5 text-muted hover:text-foreground transition-colors">
+          <button
+            onClick={sendChat}
+            disabled={!chatInput.trim() || isChatLoading}
+            className="p-1.5 text-muted hover:text-foreground transition-colors disabled:opacity-40"
+          >
             <Send size={13} />
           </button>
         </div>
